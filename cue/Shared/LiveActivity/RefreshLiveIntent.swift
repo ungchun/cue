@@ -34,7 +34,10 @@ struct RefreshLiveIntent: LiveActivityIntent {
     ///
     /// 백그라운드 인텐트는 실행 한 번에 라이브 하나만 새로 켜지는 것으로 보인다(Apple 미문서화,
     /// 포럼 보고: developer.apple.com/forums/thread/776541). 한 번에 셋을 켰더니 마지막 하나만
-    /// 남았다(2026-10-01). 기본값은 「라이브」(켜져 있는 전부) — 동작을 넣자마자 선택된 상태로
+    /// 남았다(2026-10-01). 시뮬레이터로 재현했다(2026-12-10): 한 실행 안에서 둘째 요청부터
+    /// `ActivityAuthorizationError.visibility`로 막히고, 동작을 종류별로 나누면 전부 통과한다.
+    /// 막힌 종류는 내용만 제자리로 갱신되고 8시간 한도는 리셋되지 않는다.
+    /// 기본값은 「라이브」(켜져 있는 전부) — 동작을 넣자마자 선택된 상태로
     /// 보이고, 종류 선택이 없던 옛 자동화도 이 값으로 돈다.
     @Parameter(title: "Live", default: .all)
     var kind: RefreshLiveKind

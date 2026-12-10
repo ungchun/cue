@@ -124,6 +124,8 @@ enum RefreshLiveActivityRunner {
     /// 게시하고 결과를 기록한다 — 자동화 경로라 화면이 없어, 실패 원인은 콘솔 로그로만 보인다.
     /// 성공 기록은 요청이 받아들여졌다는 뜻일 뿐이다 — 시스템이 몇 초 뒤 끄는 사례가 보고돼
     /// 있어, 실제 생존은 `done alive=`와 다음 실행의 `alive=`로 확인한다.
+    /// 실패 기록 바로 앞에 서비스의 `request blocked, updated the live card in place`가 있으면
+    /// 내용은 실렸고 8시간 한도만 리셋되지 않은 것이다(한 실행의 둘째 요청부터 막힌다).
     private static func publish(_ kind: LiveActivityKind, _ operation: () async throws -> Void) async {
         do {
             try await operation()

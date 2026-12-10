@@ -10,6 +10,7 @@
 // 로 그 신뢰를 명시적으로 표현. Apple이 향후 Sendable을 붙이면 이 어트리뷰트 제거.
 @preconcurrency import ActivityKit
 import Foundation
+import OSLog
 
 /// 메인 앱 측 라이브 액티비티 라이프사이클 구현.
 ///
@@ -56,7 +57,8 @@ actor ActivityKitLiveActivityService: LiveActivityService {
     /// 마지막 할일 게시의 **전체(미-cap) items** — 일정과 같은 이유(캘린더 토글 복원).
     private var lastReminderItems: [LiveReminderItem] = []
     /// `prepareRenewal`로 교체가 예약된 인스턴스 id(종류별). 다음 게시는 이들을 이어받지
-    /// 않고 새로 요청하며, 요청이 성공한 **뒤에** 끝낸다 — 실패하면 옛 카드가 그대로 남는다.
+    /// 않고 새로 요청하며, 요청이 성공한 **뒤에** 끝낸다 — 실패하면 그중 살아있는 카드에
+    /// 내용만 싣는다(`requestReplacing`).
     private var renewing: [LiveActivityKind: Set<String>] = [:]
 
     /// 게시·종료 직렬화 게이트 — **프로세스 공용(static)**. 단축어 러너가 서비스를 새로
@@ -135,7 +137,8 @@ actor ActivityKitLiveActivityService: LiveActivityService {
         // 같은 리스트로 이미 떠 있으면 **부드럽게 update** — 재시작은 깜빡임 + 새 인스턴스 발생.
         // listTitle은 attributes(불변)라, 리스트가 바뀐 경우엔 end 후 새로 request해야 한다.
         // 어느 쪽이든 그 하나를 뺀 같은 종류는 전부 끝낸다(종류당 1개). 교체 예약분은
-        // 이어받지도, 지금 끝내지도 않는다 — 새 카드가 뜬 뒤에 끝낸다.
+        // 이어받지도, 지금 끝내지도 않는다 — 새 카드가 뜬 뒤에 끝낸다(요청이 막혔을 때만
+        // `requestReplacing`이 그 카드를 이어받는다).
         let existing = Activity<ReminderLiveActivityAttributes>.activities
         let survivor = Activity<ReminderLiveActivityAttributes>.liveActivities
             .first { $0.attributes.listTitle == listTitle && !retiring.contains($0.id) }
@@ -148,14 +151,11 @@ actor ActivityKitLiveActivityService: LiveActivityService {
         reminderActivity = nil
 
         let attributes = ReminderLiveActivityAttributes(listTitle: listTitle)
-        stampRingAnchor()
-        reminderActivity = try Activity.request(
-            attributes: attributes,
-            content: content,
-            pushType: nil
+        let outcome = try await requestReplacing(
+            .reminder, attributes: attributes, content: content, existing: existing, retiring: retiring
         )
-        // 요청이 throw하면 여기 오지 않는다 — 교체 대상은 새 카드가 뜬 경우에만 끝낸다.
-        await endAll(existing.filter { retiring.contains($0.id) })
+        reminderActivity = outcome.handle
+        if let blocked = outcome.blocked { throw blocked }
     }
 
     func endReminder() async {
@@ -227,13 +227,11 @@ actor ActivityKitLiveActivityService: LiveActivityService {
         // 일정은 할일과 동일 우선순위(2) — Dynamic Island 표시가 같아 함께 둔다.
         let content = ActivityContent(state: state, staleDate: upcomingStart, relevanceScore: relevanceScore(for: .schedule))
 
-        stampRingAnchor()
-        scheduleActivity = try Activity.request(
-            attributes: attributes,
-            content: content,
-            pushType: nil
+        let outcome = try await requestReplacing(
+            .schedule, attributes: attributes, content: content, existing: existing, retiring: retiring
         )
-        await endAll(existing.filter { retiring.contains($0.id) })
+        scheduleActivity = outcome.handle
+        if let blocked = outcome.blocked { throw blocked }
     }
 
     func endSchedule() async {
@@ -309,13 +307,11 @@ actor ActivityKitLiveActivityService: LiveActivityService {
         }
 
         let attributes = MemoLiveActivityAttributes(startedAt: .now)
-        stampRingAnchor()
-        memoActivity = try Activity.request(
-            attributes: attributes,
-            content: content,
-            pushType: nil
+        let outcome = try await requestReplacing(
+            .memo, attributes: attributes, content: content, existing: existing, retiring: retiring
         )
-        await endAll(existing.filter { retiring.contains($0.id) })
+        memoActivity = outcome.handle
+        if let blocked = outcome.blocked { throw blocked }
     }
 
     func endMemo() async {
@@ -337,6 +333,52 @@ actor ActivityKitLiveActivityService: LiveActivityService {
         case .reminder: renewing[kind] = Set(Activity<ReminderLiveActivityAttributes>.activities.map(\.id))
         case .schedule: renewing[kind] = Set(Activity<ScheduleLiveActivityAttributes>.activities.map(\.id))
         case .focus: break
+        }
+    }
+
+    /// 새 카드를 요청하고, 뜨면 교체 대상(`retiring`)을 끝낸다.
+    ///
+    /// **요청이 막히면 교체하려던 카드에 내용만 싣는다.** 백그라운드 인텐트는 실행 한 번에 새
+    /// 요청이 하나만 통과한다 — 둘째부터 `ActivityAuthorizationError.visibility`로 실패한다
+    /// (2026-12-10 시뮬레이터 재현: 「라이브」로 메모·일정을 함께 새로고침하면 일정이 매번 실패,
+    /// 종류별 동작으로 나누면 전부 성공). 예전엔 그때 옛 카드를 그대로 둬서, 새로고침을 돌려도
+    /// 내용이 예전 그대로였다. 제자리 update는 8시간 한도를 리셋하지 못하지만 백그라운드에서도
+    /// 허용되므로 내용만큼은 최신이 된다.
+    ///
+    /// 그 경우 원래 오류를 `blocked`로 돌려준다 — 호출부가 핸들을 잡은 뒤 다시 던져, 한도가
+    /// 리셋되지 않았다는 사실이 호출처 로그에 남는다. 이어받을 카드가 없으면(앱 쪽 게시,
+    /// 교체 대상이 전부 끝난 카드) 그대로 던진다.
+    private func requestReplacing<Attrs: ActivityAttributes>(
+        _ kind: LiveActivityKind,
+        attributes: Attrs,
+        content: ActivityContent<Attrs.ContentState>,
+        existing: [Activity<Attrs>],
+        retiring: Set<String>
+    ) async throws -> (handle: Activity<Attrs>, blocked: (any Error)?)
+    where Attrs.ContentState: Sendable {
+        let replaced = existing.filter { retiring.contains($0.id) }
+        // 기준점은 요청 **전에** 옮긴다 — 위젯은 다른 프로세스에서 새 카드를 그리며 이 값을 읽어,
+        // 요청 뒤에 쓰면 첫 렌더가 옛 기준점을 읽을 수 있다. 요청이 막히면 되돌린다 — 뜨지 않은
+        // 카드가 8시간 링을 되감으면 안 된다.
+        let previousAnchor = SharedAppGroup.defaults.object(forKey: SharedAppGroup.Keys.ringAnchor) as? Double
+        stampRingAnchor()
+        do {
+            let activity = try Activity.request(attributes: attributes, content: content, pushType: nil)
+            await endAll(replaced)
+            return (activity, nil)
+        } catch {
+            restoreRingAnchor(previousAnchor)
+            guard let survivor = LiveActivityHandlePicker.liveOne(
+                from: replaced, state: { $0.activityState.handleState }
+            ) else { throw error }
+            await survivor.update(content)
+            // 이어받은 하나만 남긴다(종류당 1개) — 중복 카드·끝난 잔상이 옛 내용으로 남지 않게.
+            await endAll(replaced, except: survivor)
+            let label = kind.rawValue
+            AppLogger.liveRefresh.notice(
+                "\(label, privacy: .public): request blocked, updated the live card in place"
+            )
+            return (survivor, error)
         }
     }
 
@@ -366,6 +408,15 @@ actor ActivityKitLiveActivityService: LiveActivityService {
     /// 갱신(update)이 아닌 새 게시(`Activity.request`) 직전에만 호출해 기준점을 재설정한다.
     private func stampRingAnchor() {
         SharedAppGroup.defaults.set(Date.now.timeIntervalSince1970, forKey: SharedAppGroup.Keys.ringAnchor)
+    }
+
+    /// 요청이 막혔을 때 기준점을 요청 전 값으로 되돌린다 — 값이 없었으면 지운다.
+    private func restoreRingAnchor(_ previous: Double?) {
+        if let previous {
+            SharedAppGroup.defaults.set(previous, forKey: SharedAppGroup.Keys.ringAnchor)
+        } else {
+            SharedAppGroup.defaults.removeObject(forKey: SharedAppGroup.Keys.ringAnchor)
+        }
     }
 
     // MARK: - 잠금화면 정렬(relevanceScore)
