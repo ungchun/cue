@@ -29,6 +29,11 @@ enum RefreshLiveActivityRunner {
     /// 막혀 메모·할일이 사라지고 마지막 일정만 남았다(2026-10-01 재보고). 살아있지 않은 종류는
     /// 잠금화면에 남은 잔상까지 끝낸다.
     ///
+    /// **실을 내용이 없을 때** — "읽었는데 비었다"와 "읽지 못했다"를 가른다. 읽었으면 그 결과가
+    /// 진실이라 앱의 평소 경로와 같은 화면을 만든다(할일은 빈 목록으로 게시, 일정·메모는 카드를
+    /// 내림). 예전엔 둘 다 건너뛰어, 밖에서 다 끝낸 할일이 새로고침 뒤에도 카드에 남았다
+    /// (2026-12-10 재현). 읽지 못했을 때만 카드를 그대로 둔다 — 모르는 채로 지우지 않는다.
+    ///
     /// **`kind`** — 지정하면 그 종류만, **꺼져 있어도** 켠다. 백그라운드 인텐트는 실행 한 번에
     /// 라이브 하나만 새로 켜지는 것으로 보여(Apple 미문서화, 포럼 보고), 자동화가 종류마다 따로
     /// 실행한다. nil이면 살아있는 종류 전부(단축어의 「라이브」, 종류 선택이 없던 옛 자동화).
@@ -48,6 +53,12 @@ enum RefreshLiveActivityRunner {
         // 무료 사용자가 수동으로 켠 라이브를 단축어가 지우면 안 된다.
         guard isPremium else {
             AppLogger.liveRefresh.notice("skip: not premium")
+            return
+        }
+        // 라이브 액티비티가 꺼져 있으면(시스템 설정) 서비스가 게시를 통째로 무시한다. 그 상태로
+        // 돌면 교체 예약·잔상 정리만 실행되고 로그에는 `requested`가 찍혀 원인을 가린다.
+        guard await service.isEnabled else {
+            AppLogger.liveRefresh.notice("skip: live activities disabled")
             return
         }
         // 실행 단위 기록 — pid로 종류별 실행이 같은 프로세스인지, alive로 앞 실행의 카드가
@@ -145,12 +156,14 @@ enum RefreshLiveActivityRunner {
         service: any LiveActivityService
     ) async {
         let memo = await memoRepository.fetch()
-        // 빈 메모는 use case가 throw한다 — 시도 자체를 막아 의도를 분명히 한다.
+        // 메모를 비웠으면 카드를 내린다 — 앱도 이때 내린다(`MemoViewModel`). 그대로 두면 지운
+        // 메모가 잠금화면에 남는다. 빈 메모로 게시를 시도하면 use case가 throw할 뿐이다.
         guard RefreshLiveActivityDecision.canPublishMemo(memo) else {
-            AppLogger.liveRefresh.notice("memo: skip, empty")
+            AppLogger.liveRefresh.notice("memo: empty, ending card")
+            await service.endMemo()
             return
         }
-        // 내용을 확인한 뒤에야 교체를 건다 — 새로 만들 게 없으면 살아있는 카드를 그대로 둔다.
+        // 내용을 확인한 뒤에야 교체를 건다.
         await service.prepareRenewal(.memo)
         await publish(.memo) { try await StartMemoLiveActivityUseCase(service: service)(memo) }
     }
@@ -168,9 +181,23 @@ enum RefreshLiveActivityRunner {
         service: any LiveActivityService,
         now: Date
     ) async {
-        guard await repository.currentAccess() == .granted else { return }
+        // 읽지 못하면 카드를 그대로 둔다 — 이유는 로그에 남긴다(자동화 경로엔 화면이 없다).
+        guard await repository.currentAccess() == .granted else {
+            AppLogger.liveRefresh.notice("reminder: skip, no access")
+            return
+        }
         guard let lists = try? await repository.fetchLists(),
-              let all = try? await repository.fetchReminders() else { return }
+              let all = try? await repository.fetchReminders() else {
+            AppLogger.liveRefresh.notice("reminder: skip, fetch failed")
+            return
+        }
+        // 리스트가 하나도 없으면 저장소를 못 읽은 것으로 본다. EventKit 저장소는 조회 실패를
+        // 빈 배열로 돌려줘(`EventKitRemindersRepository`), 그대로 믿으면 멀쩡한 카드를 비운다.
+        // 리스트가 정말 0개인 사용자는 실을 할일도 없으니 이 판단으로 잃는 게 없다.
+        guard RefreshLiveActivityDecision.canTrustReminders(lists: lists) else {
+            AppLogger.liveRefresh.notice("reminder: skip, no lists readable")
+            return
+        }
 
         let scope = RefreshLiveActivitySelection.reminderScope(
             scopeID: settings.liveAlwaysOnReminderScopeID, lists: lists
@@ -179,10 +206,10 @@ enum RefreshLiveActivityRunner {
             all, hiddenListIDs: settings.hiddenReminderListIDs
         )
         let items = RefreshLiveActivitySelection.matching(visible, scope: scope, now: now)
-        // 빈 목록으로 게시하면 잠금화면에 빈 카드가 남는다 — 아무것도 안 하는 편이 낫다.
-        guard !items.isEmpty else {
-            AppLogger.liveRefresh.notice("reminder: skip, no items in scope")
-            return
+        // 범위가 비어도 게시한다 — 앱의 항상 표시 경로와 같은 결과(빈 카드). 건너뛰면 밖에서
+        // 다 끝낸 할일이 카드에 남고, 8시간 한도도 다시 시작되지 않는다.
+        if items.isEmpty {
+            AppLogger.liveRefresh.notice("reminder: no items in scope, publishing empty")
         }
 
         let colors = Dictionary(uniqueKeysWithValues: lists.compactMap { list in
@@ -209,20 +236,35 @@ enum RefreshLiveActivityRunner {
         service: any LiveActivityService,
         now: Date
     ) async {
-        guard await eventsRepository.currentAccess() == .granted else { return }
+        guard await eventsRepository.currentAccess() == .granted else {
+            AppLogger.liveRefresh.notice("schedule: skip, no access")
+            return
+        }
         // 화면의 첫 페이지와 같은 폭(30일)을 읽는다 — use case가 총량을 다시 자르므로
         // 여기서는 "다가오는 일정이 충분히 들어오는" 범위면 된다.
         let from = Calendar.current.startOfDay(for: now)
         guard let to = Calendar.current.date(byAdding: .day, value: 30, to: from),
               let fetched = try? await eventsRepository.fetchEvents(from: from, to: to)
-        else { return }
+        else {
+            AppLogger.liveRefresh.notice("schedule: skip, fetch failed")
+            return
+        }
 
         let visible = RefreshLiveActivitySelection.visibleEvents(
             fetched, hiddenCalendarIDs: settings.hiddenCalendarIDs
         )
-        // 다가오는 일정이 없으면 use case가 게시하지 않는다 — 끝내기 전에 먼저 확인한다.
+        // 다가오는 일정이 없으면 use case가 게시하지 않는다 — 앱도 쓰기 뒤 갱신에서 이때 카드를
+        // 내린다(`ScheduleViewModel`). 그대로 두면 이미 끝난 일정이 "오늘" 라벨로 남는다.
         guard !StartScheduleLiveActivityUseCase.groupIntoDays(visible, now: now).isEmpty else {
-            AppLogger.liveRefresh.notice("schedule: skip, no upcoming events")
+            // 캘린더가 하나도 안 읽히면 저장소를 못 읽은 것 — 일정 조회는 실패도 빈 배열이라
+            // (`EventKitEventsRepository`), 그걸 "일정 없음"으로 믿고 카드를 내리면 안 된다.
+            let calendars = (try? await eventsRepository.fetchCalendars()) ?? []
+            guard RefreshLiveActivityDecision.canTrustEvents(calendars: calendars) else {
+                AppLogger.liveRefresh.notice("schedule: skip, no calendars readable")
+                return
+            }
+            AppLogger.liveRefresh.notice("schedule: no upcoming events, ending card")
+            await service.endSchedule()
             return
         }
         let week = await weekEvents(eventsRepository, settings: settings, now: now)

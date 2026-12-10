@@ -20,4 +20,21 @@ enum RefreshLiveActivityDecision {
     static func canPublishMemo(_ memo: Memo) -> Bool {
         !memo.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+
+    /// 할일 조회 결과를 믿어도 되는가 — 리스트가 하나라도 읽혀야 한다.
+    ///
+    /// 조회 결과가 비었을 때 "다 끝냈다"와 "저장소를 못 읽었다"를 가르는 기준이다. EventKit
+    /// 저장소는 조회 실패를 오류가 아니라 빈 배열로 돌려줘 둘이 구분되지 않는다. 미리 알림에는
+    /// 기본 리스트가 있으므로, 리스트가 0개면 읽지 못한 쪽으로 보고 카드를 건드리지 않는다.
+    static func canTrustReminders(lists: [ReminderList]) -> Bool {
+        !lists.isEmpty
+    }
+
+    /// 일정 조회 결과를 믿어도 되는가 — 캘린더가 하나라도 읽혀야 한다(할일 쪽과 같은 이유).
+    ///
+    /// "다가오는 일정 없음"은 카드를 **내리는** 판단이라 더 조심한다 — 못 읽은 걸 없다고 믿으면
+    /// 멀쩡한 카드가 사라진다.
+    static func canTrustEvents(calendars: [EventCalendar]) -> Bool {
+        !calendars.isEmpty
+    }
 }
